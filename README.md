@@ -84,12 +84,12 @@ pia_user='<USERNAME>' pia_pass='<PASSWORD>' pia_bypass='false' ./pia_wireguard.s
 ## Features
 - **Idempotent**: Safe to run multiple times, only configures what's needed
 - **Robust**: Automatic retries with exponential backoff for flaky operations
-- **Secure**: PIA CA and server-list RSA pubkey embedded (gzip+base64); TLS pinning and signature verification for all API calls
+- **Secure**: Verifies the RSA signature on the server list, uses the bundled PIA CA for WireGuard and port-forwarding TLS, and uses normal TLS verification for the public token API
 - **Modular**: Each stage is independent and can be run separately
 - **Tunnel healthcheck**: Verifies handshake age, TX transfer, and return-path liveness on every run; unhealthy tunnel triggers automatic rebuild
 - **Region change detection**: Automatically clears dependent state when switching regions
-- **Server failover**: Parses all meta/WG servers in a region; selects first reachable; on auth or tunnel failure clears region so the next run refetches and tries another server
-- **WAN recovery**: PIA API traffic (serverlist, token, auth) uses DoH and the default-route interface so the script can recover when the tunnel is up but broken (within one cron interval)
+- **Server failover**: Selects the first WireGuard server in the signed region list that passes its TLS probe. On WireGuard authentication or tunnel failure, clears the region so the next run can select a server again.
+- **WAN recovery**: Resolves the server-list and public token hosts with DoH. Binds server-list, token and WireGuard authentication requests to the default-route interface so they can work even if the tunnel is broken.
 - **IPv6 leak prevention**: Drops all routed IPv6 traffic via ip6tables to prevent leaks bypassing the VPN; LAN-to-LAN IPv6 is unaffected
 - **Port forwarding**: Forward to devices or router itself with automatic NAT configuration
 - **Split tunnelling**: Optional VPN bypass for specific IPs (enabled by default for Google RCS)
@@ -215,9 +215,9 @@ The script runs through these stages sequentially:
 1. **init_script**: Validates credentials, sets defaults, decodes embedded CA and server-list pubkey, saves config
 2. **init_module**: Loads WireGuard kernel module, creates `wg0` interface
 3. **healthcheck_tunnel** (pre-flight): Checks tunnel health (including sslocal liveness when endpoint is `127.0.0.1:51820`); if unhealthy, clears session state to trigger a full rebuild
-4. **get_region**: Fetches region server information, verifies signature, selects first reachable server
+4. **get_region**: Verifies the server-list signature and selects or reuses a WireGuard server after a TLS probe. It does not probe regional metadata servers.
 5. **get_shadowsocks** (optional): Fetches Shadowsocks server list, verifies signature, parses server for the configured SS region
-6. **get_token**: Generates authentication token
+6. **get_token**: Reuses the saved token or gets one from PIA's public v2 token API. If the public API fails, reports the error and keeps the selected region for the next run.
 7. **gen_peer**: Generates WireGuard key pair
 8. **get_auth**: Authenticates with PIA and gets server details
 9. **set_shadowsocks** (optional): Starts or restarts sslocal tunnel (detects stale forward-addr on server failover)

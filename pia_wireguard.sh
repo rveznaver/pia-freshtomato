@@ -181,7 +181,7 @@ init_script() {
   [ -n "${PIA_CA:-}" ] && [ -z "${pia_cert:-}" ] && pia_cert=$(echo "${PIA_CA}" | openssl base64 -A -d | gzip -d)
   [ -n "${PIA_SIG:-}" ] && [ -z "${pia_pubkey:-}" ] && pia_pubkey=$(echo "${PIA_SIG}" | openssl base64 -A -d | gzip -d)
 
-  # Save credentials to config (preserve other variables)
+  # Keep runtime state except for the obsolete metadata IP.
   local vars_init
   vars_init=$(cat <<EOF
 pia_user="${pia_user}"
@@ -193,7 +193,7 @@ pia_bypass="${pia_bypass}"
 pia_duckdns="${pia_duckdns}"
 EOF
   )
-  printf "%s\n%s\n" "$(grep -v '^pia_' pia_config 2>/dev/null || true)" "${vars_init}" > pia_config
+  printf "%s\n%s\n" "$(grep -v -e '^pia_' -e '^region_meta_ip=' pia_config 2>/dev/null || true)" "${vars_init}" > pia_config
 
   echo '[+] Script ready'
 }
@@ -237,17 +237,16 @@ get_region() {
   var_wan=$(ip route show table main 2>/dev/null | awk '/^default / {print $5; exit}')
   [ -z "${var_wan:-}" ] && error_exit "WAN interface not found"
 
-  # Optional connectivity test for cached server; skip refetch if both meta and WG reachable
-  if [ -n "${region_cn:-}" ] && [ -n "${region_meta_ip:-}" ] && [ -n "${region_wg_ip:-}" ] && \
-     [ "${region_id:-}" = "${pia_vpn}" ]; then
-    [ -n "${pia_cert:-}" ] && echo "${pia_cert}" > pia_tmp_cert
-    if [ -s pia_tmp_cert ]; then
-      if curl --interface "${var_wan}" -sS -o /dev/null -m 5 --connect-to "${region_cn}::${region_meta_ip}:" --cacert pia_tmp_cert "https://${region_cn}/" 2>/dev/null && \
-         curl --interface "${var_wan}" -sS -o /dev/null -m 5 --connect-to "${region_cn}::${region_wg_ip}:" --cacert pia_tmp_cert "https://${region_cn}:1337/" 2>/dev/null; then
-        rm -f pia_tmp_cert
-        echo '[=] Region info already exists (cached server reachable)'
-        return 0
-      fi
+  [ -n "${pia_cert:-}" ] || error_exit "pia_cert not set"
+  printf '%s\n' "${pia_cert}" > pia_tmp_cert
+
+  if [ -n "${region_cn:-}" ] && [ -n "${region_wg_ip:-}" ] && \
+     [ "${region_wg_port:-}" = '1337' ] && [ "${region_id:-}" = "${pia_vpn}" ]; then
+    if curl --interface "${var_wan}" -sS -o /dev/null -m 5 --cacert pia_tmp_cert \
+        --connect-to "${region_cn}::${region_wg_ip}:" "https://${region_cn}:1337/"; then
+      rm -f pia_tmp_cert
+      echo '[=] Region info already exists (cached server reachable)'
+      return 0
     fi
     echo '[~] Connectivity failed for cached server, refetching serverlist'
     logger -t pia_wireguard "Connectivity failed for cached server, refetching serverlist"
@@ -282,58 +281,51 @@ get_region() {
   rm -f pia_tmp_sig pia_tmp_json pia_tmp_pubkey
   echo '[*] Server list signature verified'
 
-  # PHP: validate region (offline, port_forward), output region_id and meta/wg lists
+  # Output port-forward support first, followed by verified WireGuard server names and IPs.
   local var_php vars_region
   var_php=$(cat <<'EOF'
-    $r = current(array_filter(json_decode(stream_get_contents(STDIN))->regions, fn($x) => $x->id == "REGION_ID"));
-    if (!$r) die("ERROR: Region 'REGION_ID' not found\n");
-    if (!empty($r->offline)) die("ERROR: Region REGION_ID is offline\n");
-    echo "region_id=\"REGION_ID\"\n";
-    echo "region_pf=\"" . (empty($r->port_forward) ? "false" : "true") . "\"\n";
-    echo "region_wg_port=\"1337\"\n";
-    $wg_ip = array_column(json_decode(json_encode($r->servers->wg), true), "ip", "cn");
-    $pairs = array_filter(array_map(fn($m) => isset($wg_ip[$m->cn]) ? "{$m->cn}#{$m->ip}#{$wg_ip[$m->cn]}" : null, $r->servers->meta));
-    echo "region_list=\"" . implode(",", $pairs) . "\"\n";
+    $id = $argv[1];
+    $regions = json_decode(stream_get_contents(STDIN), flags: JSON_THROW_ON_ERROR)->regions;
+    $r = current(array_filter($regions, fn($x) => $x->id === $id));
+    if (!$r) die("ERROR: Region '$id' not found\n");
+    if (!empty($r->offline)) die("ERROR: Region $id is offline\n");
+    echo empty($r->port_forward) ? "false\n" : "true\n";
+    foreach ($r->servers->wg ?? [] as $server) {
+      if (preg_match('/\A[A-Za-z0-9][A-Za-z0-9.-]*\z/', $server->cn ?? '')
+          && filter_var($server->ip ?? '', FILTER_VALIDATE_IP, FILTER_FLAG_IPV4)) {
+        echo "$server->cn $server->ip\n";
+      }
+    }
 EOF
   )
-  var_php=$(echo "${var_php}" | sed "s/REGION_ID/${pia_vpn}/g")
-  vars_region=$(echo "${var_json}" | php -r "${var_php}" 2>/dev/null)
-  [ -z "${vars_region}" ] && error_exit "Failed to parse region or region validation failed"
-  echo "${vars_region}" | grep -q '^ERROR:' && error_exit "${vars_region}"
+  # shellcheck disable=SC2310  # php is a function wrapper on FreshTomato.
+  vars_region=$(printf '%s' "${var_json}" | php -r "${var_php}" -- "${pia_vpn}") || error_exit "Failed to parse server list"
+  case "${vars_region}" in
+    ERROR:*) error_exit "${vars_region}" ;;
+    *) ;;
+  esac
 
-  # Parse region_list (comma-separated items, each item is cn#meta_ip#wg_ip, matched by cn)
-  local var_region_list
-  var_region_list=$(echo "${vars_region}" | grep '^region_list=' | cut -d= -f2- | tr -d '"' | sed 's/,/\n/g')
-  [ -n "${var_region_list}" ] || error_exit "No meta or WG servers in region"
+  local var_cn var_wg_ip var_region_pf var_region_list
+  var_region_pf=$(printf '%s\n' "${vars_region}" | sed -n '1p')
+  var_region_list=$(printf '%s\n' "${vars_region}" | sed '1d')
+  [ -n "${var_region_list}" ] || error_exit "No WireGuard servers in region ${pia_vpn}"
 
-  # Certificate for connectivity probe
-  echo "${pia_cert}" > pia_tmp_cert
-  [ -s pia_tmp_cert ] || error_exit "Certificate not available for connectivity test"
-
-  # First reachable (cn, meta_ip, wg_ip) pair wins
-  local var_line var_cn var_meta_ip var_wg_ip var_region_pf var_found
-  var_found='false'
-
-  var_region_pf=$(echo "${vars_region}" | grep '^region_pf=' | head -1 | cut -d= -f2- | tr -d '"')
-  [ -z "${var_region_pf:-}" ] && var_region_pf='false'
-
-  while [ -n "${var_region_list}" ]; do
-    var_line=$(echo "${var_region_list}" | sed -n '1p')
-    var_cn=$(echo "${var_line}" | cut -d# -f1)
-    var_meta_ip=$(echo "${var_line}" | cut -d# -f2)
-    var_wg_ip=$(echo "${var_line}" | cut -d# -f3)
-    if curl --interface "${var_wan}" -sS -o /dev/null -m 5 --connect-to "${var_cn}::${var_meta_ip}:" --cacert pia_tmp_cert "https://${var_cn}/" 2>/dev/null && \
-       curl --interface "${var_wan}" -sS -o /dev/null -m 5 --connect-to "${var_cn}::${var_wg_ip}:" --cacert pia_tmp_cert "https://${var_cn}:1337/" 2>/dev/null; then
-      printf "%s\n" "$(grep -v '^region_' pia_config 2>/dev/null || true)" "region_id=\"${pia_vpn}\"" "region_cn=\"${var_cn}\"" "region_meta_ip=\"${var_meta_ip}\"" "region_wg_ip=\"${var_wg_ip}\"" "region_wg_port=\"1337\"" "region_pf=\"${var_region_pf}\"" > pia_config
+  while IFS=' ' read -r var_cn var_wg_ip; do
+    if curl --interface "${var_wan}" -sS -o /dev/null -m 5 --cacert pia_tmp_cert \
+        --connect-to "${var_cn}::${var_wg_ip}:" "https://${var_cn}:1337/"; then
+      printf '%s\n' "$(grep -v '^region_' pia_config 2>/dev/null || true)" \
+        "region_id=\"${pia_vpn}\"" "region_cn=\"${var_cn}\"" "region_wg_ip=\"${var_wg_ip}\"" \
+        'region_wg_port="1337"' "region_pf=\"${var_region_pf}\"" > pia_config
+      rm -f pia_tmp_cert
       echo "[+] Region info ready (selected ${var_cn})"
       logger -t pia_wireguard "Selected ${var_cn}"
-      var_found='true'
-      break
+      return 0
     fi
-    var_region_list=$(echo "${var_region_list}" | sed '1d')
-  done
+  done <<EOF
+${var_region_list}
+EOF
   rm -f pia_tmp_cert
-  [ "${var_found}" = 'true' ] || error_exit "No reachable server in region ${pia_vpn}"
+  error_exit "No reachable WireGuard server in region ${pia_vpn}"
 }
 
 get_shadowsocks() {
@@ -462,46 +454,32 @@ get_token() {
   # Validate required variables
   [ -z "${pia_user:-}" ] && error_exit "pia_user not set"
   [ -z "${pia_pass:-}" ] && error_exit "pia_pass not set"
-  [ -z "${region_cn:-}" ] && error_exit "region_cn not set"
-  [ -z "${region_meta_ip:-}" ] && error_exit "region_meta_ip not set"
-  [ -z "${pia_cert:-}" ] && error_exit "pia_cert not set"
   # WAN interface for PIA API (recovery when tunnel is broken)
-  local var_wan
+  local var_wan var_resolved_ip var_response var_token
   var_wan=$(ip route show table main 2>/dev/null | awk '/^default / {print $5; exit}')
   [ -z "${var_wan:-}" ] && error_exit "WAN interface not found"
-  # Write certificate file (needed by curl)
-  echo "${pia_cert}" > pia_tmp_cert
-  [ -s pia_tmp_cert ] || error_exit "Failed to write certificate"
-  local var_php var_token
-  # Parse token from JSON; meta API has status+token, public v2 API has token only
-  var_php=$(cat <<'EOF'
-    $d = json_decode(stream_get_contents(STDIN));
-    if (!$d || (isset($d->status) && $d->status !== "OK")) exit(1);
-    echo $d->token ?? "";
-EOF
-  )
-  # Try region meta generateToken first
-  # shellcheck disable=SC2310  # php is a function wrapper for php-cli on FreshTomato
-  if ! var_token=$(curl --interface "${var_wan}" --retry 5 --connect-timeout 5 -m 20 -Ss -u "${pia_user}:${pia_pass}" --connect-to "${region_cn}::${region_meta_ip}:" --cacert pia_tmp_cert "https://${region_cn}/authv3/generateToken" | php -r "${var_php}"); then
-    echo '[~] Meta token failed, trying public token API...'
-    # Resolve PIA hostname via DoH over WAN (--doh-url doesn't respect --interface)
-    local var_resolved_ip
-    var_resolved_ip=$(curl --interface "${var_wan}" -sS -m 10 \
-      "https://1.1.1.1/dns-query?name=www.privateinternetaccess.com&type=A" \
-      -H "accept: application/dns-json" | \
-      php -r '$d=json_decode(stream_get_contents(STDIN)); foreach($d->Answer??[] as $a) if($a->type===1){echo $a->data;break;}')
-    echo "${var_resolved_ip}" | grep -q '^[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}$' || \
-      error_exit "DoH resolve failed for www.privateinternetaccess.com"
-    # Fallback: public token endpoint
-    if ! var_token=$(curl --interface "${var_wan}" --resolve "www.privateinternetaccess.com:443:${var_resolved_ip}" --retry 5 --connect-timeout 5 -m 20 -Ss -X POST -F "username=${pia_user}" -F "password=${pia_pass}" "https://www.privateinternetaccess.com/api/client/v2/token" | php -r "${var_php}"); then
-      # Both failed: clear region so next run re-selects server pair
-      printf "%s\n" "$(grep -v '^region_\|^token=\|^auth_\|^portforward_' pia_config 2>/dev/null || true)" > pia_config
-      error_exit "Token generation failed (meta and public API); region cleared for next run"
-    fi
-  fi
-  # Remove certificate file
-  rm -f pia_tmp_cert
-  [ -n "${var_token}" ] || error_exit "Failed to parse token"
+
+  # Resolve PIA hostname via DoH over WAN (--doh-url doesn't respect --interface)
+  # shellcheck disable=SC2016  # Dollar signs below belong to PHP.
+  var_resolved_ip=$(curl --interface "${var_wan}" -sS -m 10 \
+    "https://1.1.1.1/dns-query?name=www.privateinternetaccess.com&type=A" \
+    -H "accept: application/dns-json" | \
+    php -r '$d=json_decode(stream_get_contents(STDIN)); foreach($d->Answer??[] as $a) if($a->type===1){echo $a->data;break;}')
+  echo "${var_resolved_ip}" | grep -q '^[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}\.[0-9]\{1,3\}$' || \
+    error_exit "DoH resolve failed for www.privateinternetaccess.com"
+
+  # FreshTomato curl is built without multipart support.
+  var_response=$(curl --interface "${var_wan}" --resolve "www.privateinternetaccess.com:443:${var_resolved_ip}" \
+    --retry 5 --connect-timeout 5 -m 20 -fSs \
+    --data-urlencode "username=${pia_user}" --data-urlencode "password=${pia_pass}" \
+    "https://www.privateinternetaccess.com/api/client/v2/token") || error_exit "PIA public v2 token request failed"
+  # shellcheck disable=SC2016,SC2310  # PHP code; php may be a function wrapper.
+  var_token=$(printf '%s' "${var_response}" | php -r '
+    $token = json_decode(stream_get_contents(STDIN))->token ?? null;
+    if (!is_string($token) || !preg_match("~\A[A-Za-z0-9._+/=:-]+\z~", $token)) exit(1);
+    echo $token;
+  ') || error_exit "PIA public v2 token response did not contain a valid token"
+
   printf "%s\n%s\n" "$(grep -v '^token=' pia_config 2>/dev/null || true)" "token=\"${var_token}\"" > pia_config
   echo '[+] Token ready'
 }
